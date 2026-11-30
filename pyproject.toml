@@ -102,7 +102,7 @@ Issues = "https://github.com/sillohq/core/issues"
 [project.optional-dependencies]
 # Test clients are opt-in for production installs but have a named extra so
 # importing ``sillo.testclient`` never depends on an undocumented package.
-test = ["httpx>=0.23.3,<0.29.0"]
+test = ["httpx>=0.23.3,<0.30.0"]
 # Authentication & JWT
 jwt = ["pyjwt>=2.7.0"]
 
@@ -193,7 +193,7 @@ dev = [
     "pytest>=8.3.4,<9.1.0",
     "pytest-asyncio>=0.25.3,<1.5.0",
     "coverage>=6.3,<8.0",
-    "httpx>=0.23.3,<0.29.0",
+    "httpx>=0.23.3,<0.30.0",
     # The Redis queue's durability tests need a server that executes Lua, so
     # the atomicity they assert is the scripts' and not a stub's. The [lua]
     # extra pulls lupa; without it fakeredis answers EVAL with "unknown
