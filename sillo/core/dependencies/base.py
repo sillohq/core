@@ -43,6 +43,9 @@ class Depend:
         dependency: The callable whose return value will be injected. ``None``
             is permitted only for a bare router-level ``Depend()`` placeholder,
             which the solver skips.
+        get_context: Whether ``dependency`` receives the context positionally.
+        use_cache: Whether the resolved value is cached for the rest of the
+            request. Defaults to ``True``.
     """
 
     def __init__(
@@ -50,6 +53,7 @@ class Depend:
         dependency: Callable[..., Any] | None = None,
         *,
         get_context: bool = False,
+        use_cache: bool = True,
     ) -> None:
         """
         Initialize a Depend marker around a dependency callable.
@@ -69,6 +73,11 @@ class Depend:
                 connection pulled off ``ctx.app.state``, the current user read
                 from ``ctx`` — and it is then invoked like a route handler,
                 context as its first positional parameter.
+            use_cache: Whether the resolved value is cached for the rest of
+                the request. Defaults to ``True``: declaring the same
+                dependency twice in one request calls it once and reuses the
+                result. Pass ``False`` for a dependency that must run every
+                time it is declared.
 
         Returns:
             None. This constructor initializes the ``Depend`` marker instance.
@@ -98,6 +107,7 @@ class Depend:
         """
         self.dependency = dependency
         self.get_context = get_context
+        self.use_cache = use_cache
 
     def __class_getitem__(cls, item: Any):
         """
@@ -171,11 +181,14 @@ class Dependant:
         is_coroutine: ``True`` if ``call`` is an ``async def`` function.
         is_generator: ``True`` if ``call`` is a synchronous generator function.
         is_async_generator: ``True`` if ``call`` is an async generator function.
-        cache_key: An optional tuple used as a cache key for deduplication.
-            When set, repeated resolutions of the same dependency within a
-            single request return the cached value. ``None`` disables caching.
-        use_cache: Whether to use caching for this dependency. Defaults to
-            ``True``.
+        cache_key: The tuple used as a cache key for deduplication. Every
+            dependant gets one — ``(callable, tuple_of_nested_Depend_names)`` —
+            so repeated resolutions of the same callable within a single
+            request reuse the first result. Nested dependencies declared under
+            the same names share an entry.
+        use_cache: Whether this dependency's result is cached and reused
+            within the request. Defaults to ``True``; ``Depend(fn,
+            use_cache=False)`` opts a dependency out.
         validator: The ``CompiledValidator`` holding the Pydantic models built
             for this callable's validated parameters, or ``None`` when it
             declares none. Compiled once here at registration so request-time
@@ -223,6 +236,7 @@ def get_dependant(
     *,
     strict_validation: bool = False,
     needs_context: bool = True,
+    use_cache: bool = True,
 ) -> Dependant:
     """
     Analyze a callable's signature and build a Dependant dependency tree.
@@ -252,6 +266,9 @@ def get_dependant(
             dependency built from ``Depend(fn, get_context=False)``, whose
             first parameter is analyzed like any other rather than reserved
             for the context.
+        use_cache: Whether the resolved value is reused when this callable is
+            resolved again in the same request. ``True`` by default; mirrors
+            ``Depend(fn, use_cache=False)`` for an opted-out dependency.
 
     Returns:
         A fully constructed ``Dependant`` instance with its dependency tree,
@@ -290,6 +307,7 @@ def get_dependant(
                 param_name,
                 strict_validation=strict_validation,
                 needs_context=default.get_context,
+                use_cache=default.use_cache,
             )
             deps.append(sub)
             cache_key_parts.append(param_name)
@@ -308,9 +326,15 @@ def get_dependant(
     )
     extractors = list(validator.legacy)
 
-    cache_key: Any = None
-    if cache_key_parts:
-        cache_key = (call, tuple(cache_key_parts))
+    # Every dependant gets a cache key, so a callable resolved twice in the
+    # same request runs once regardless of whether it has sub-dependencies.
+    # Dependencies that must run on every declaration opt out with
+    # `Depend(fn, use_cache=False)`; the solver honours that flag and simply
+    # ignores the key.
+    cache_key: tuple[Callable[..., Any], tuple[str, ...]] = (
+        call,
+        tuple(cache_key_parts),
+    )
 
     dependant = Dependant(
         call=call,
@@ -322,7 +346,7 @@ def get_dependant(
         is_generator=inspect.isgeneratorfunction(call),
         is_async_generator=inspect.isasyncgenfunction(call),
         cache_key=cache_key,
-        use_cache=True,
+        use_cache=use_cache,
         needs_context=needs_context,
     )
     dependant._execution_plan = _build_execution_plan(dependant)

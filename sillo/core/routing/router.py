@@ -686,6 +686,8 @@ class Route(BaseRoute):
         dependency_cache: dict[Any, Any] = {}
 
         for rd in self._router_dependants:
+            if rd.use_cache and rd.cache_key and rd.cache_key in dependency_cache:
+                continue
             sub_values = await solve_dependencies(
                 rd, ctx, dependency_cache, cleanup_callbacks
             )
@@ -954,7 +956,11 @@ class Router(BaseRouter):
         # get_dependant() would be inspecting None. This was hidden by an
         # implicit-Optional annotation that claimed dependency was never None.
         self.dependencies: list[Dependant] = [
-            get_dependant(d.dependency, needs_context=d.get_context)
+            get_dependant(
+                d.dependency,
+                needs_context=d.get_context,
+                use_cache=d.use_cache,
+            )
             for d in (dependencies or [])
             if d.dependency is not None
         ]
