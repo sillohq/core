@@ -205,7 +205,7 @@ dev = [
     # particular adds checks between patch releases. Upper-bounded so a
     # version bump is a commit somebody chose to make.
     "ruff>=0.16.0,<0.18",
-    "ty>=0.0.63,<0.1",
+    "ty>=0.0.63,<1.1",
     # Type stubs
     "typing-extensions==4.16.0",
 ]
@@ -410,7 +410,7 @@ dev = [
     # particular adds checks between patch releases. Upper-bounded so a
     # version bump is a commit somebody chose to make.
     "ruff>=0.16.0,<0.18",
-    "ty>=0.0.63,<0.1",
+    "ty>=0.0.63,<1.1",
     # Type hints
     "typing-extensions>=4.12.2",
     # Extras
