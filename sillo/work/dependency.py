@@ -8,7 +8,7 @@ task managers directly in your handler signatures without manually
 reaching into ``ctx.app.state``.
 
 Each provider takes the active context, so it is declared with
-``get_context=True`` — ``Depend``'s default changed to ``False`` in 1.0.0a3,
+``get_context=True`` — ``Depend``'s default changed to ``False`` in 1.0.0rc1,
 since most dependencies need no context at all; these do.
 
 Usage::

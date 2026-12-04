@@ -846,3 +846,122 @@ def test_context_dependency_and_plain_dependency_in_one_handler(
         data = resp.json()
         assert data["path"] == "/mixed-handler"
         assert data["db"] == "db_connected"
+
+
+# ========== Per-request caching ==========
+
+
+def test_leaf_dependency_is_cached_within_a_request(
+    test_client_factory: Callable[[SilloApp], TestClient],
+):
+    """Two parents sharing a leaf dependency resolve it once per request."""
+    app = SilloApp()
+    calls = {"db": 0}
+
+    def get_db(ctx: HttpContext):
+        calls["db"] += 1
+        return object()
+
+    def needs_db_a(ctx: HttpContext, db=Depend(get_db, get_context=True)):
+        return db
+
+    def needs_db_b(ctx: HttpContext, db=Depend(get_db, get_context=True)):
+        return db
+
+    @app.get("/cached")
+    async def handler(
+        ctx: HttpContext,
+        a=Depend(needs_db_a, get_context=True),
+        b=Depend(needs_db_b, get_context=True),
+    ):
+        return json({"same": a is b})
+
+    with test_client_factory(app) as client:
+        resp = client.get("/cached")
+        assert resp.status_code == 200
+        assert resp.json()["same"] is True
+        assert calls["db"] == 1
+
+
+def test_dependency_cache_resets_between_requests(
+    test_client_factory: Callable[[SilloApp], TestClient],
+):
+    """The cache is per request: a second request resolves the dependency again."""
+    app = SilloApp()
+    calls = {"n": 0}
+
+    def counted():
+        calls["n"] += 1
+        return calls["n"]
+
+    @app.get("/counted")
+    async def handler(
+        ctx: HttpContext,
+        first=Depend(counted),
+        second=Depend(counted),
+    ):
+        return json({"value": first})
+
+    with test_client_factory(app) as client:
+        assert client.get("/counted").json()["value"] == 1
+        assert client.get("/counted").json()["value"] == 2
+        assert calls["n"] == 2
+
+
+def test_use_cache_false_runs_on_every_declaration(
+    test_client_factory: Callable[[SilloApp], TestClient],
+):
+    """Depend(fn, use_cache=False) opts out of per-request deduplication."""
+    app = SilloApp()
+    calls = {"n": 0}
+
+    def fresh():
+        calls["n"] += 1
+        return calls["n"]
+
+    @app.get("/uncached")
+    async def handler(
+        ctx: HttpContext,
+        a=Depend(fresh),
+        b=Depend(fresh),
+        c=Depend(fresh, use_cache=False),
+        d=Depend(fresh, use_cache=False),
+    ):
+        return json({"same": a is b, "c": c, "d": d})
+
+    with test_client_factory(app) as client:
+        resp = client.get("/uncached")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["same"] is True
+        assert data["c"] == 2
+        assert data["d"] == 3
+        assert calls["n"] == 3
+
+
+def test_cached_generator_dependency_cleans_up_once(
+    test_client_factory: Callable[[SilloApp], TestClient],
+):
+    """A generator dependency declared twice yields once and tears down once."""
+    app = SilloApp()
+    events = []
+
+    def resource():
+        try:
+            yield "resource"
+        finally:
+            events.append("closed")
+
+    @app.get("/cached-generator")
+    async def handler(
+        ctx: HttpContext,
+        a=Depend(resource),
+        b=Depend(resource),
+    ):
+        return json({"same": a is b})
+
+    with test_client_factory(app) as client:
+        resp = client.get("/cached-generator")
+        assert resp.status_code == 200
+        assert resp.json()["same"] is True
+        assert events == ["closed"]

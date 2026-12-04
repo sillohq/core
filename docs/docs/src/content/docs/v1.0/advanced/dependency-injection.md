@@ -177,7 +177,7 @@ class Dependant:
 | `is_coroutine`       | `bool`                                       | `True` if `call` is `async def`. |
 | `is_generator`       | `bool`                                       | `True` if `call` is a sync generator (`def` + `yield`). |
 | `is_async_generator` | `bool`                                       | `True` if `call` is an async generator (`async def` + `yield`). |
-| `cache_key`          | `tuple[Callable, tuple[str, ...]] \| None`   | Cache key for deduplication. `None` disables caching. |
+| `cache_key`          | `tuple[Callable, tuple[str, ...]] \| None`   | Cache key for deduplication. Every dependant built by `get_dependant` gets one. |
 | `use_cache`          | `bool`                                       | Whether to consult the cache before executing. Default `True`. |
 | `needs_context`      | `bool`                                       | Whether `call` takes the context positionally. Mirrors the owning `Depend(get_context=...)`; always `True` for the root (handler) node. |
 | `_execution_plan`    | `list[ExecutionStep]`                        | Pre-computed DFS post-order flat list. Built once at registration. |
@@ -299,15 +299,17 @@ models stored in the `CompiledValidator`.
 ### 11.5.3  Cache Key Construction
 
 ```python
-# base.py:278-280
-cache_key: Any = None
-if cache_key_parts:
-    cache_key = (call, tuple(cache_key_parts))
+# base.py
+cache_key: tuple[Callable[..., Any], tuple[str, ...]] = (
+    call,
+    tuple(cache_key_parts),
+)
 ```
 
-The cache key is `(callable, tuple_of_dependency_param_names)`. Two calls to
-`Depend(same_func)` share the same cache key, so a dependency resolved once
-per request is never re-executed.
+Every dependant gets a cache key, `(callable, tuple_of_nested_Depend_names)`.
+Two calls to `Depend(same_func)` share the same key, so a dependency resolved
+once per request is never re-executed. `Depend(same_func, use_cache=False)`
+skips the cache and runs on every declaration.
 
 ### 11.5.4  Introspection
 
@@ -494,7 +496,7 @@ The cache is a `dict[tuple[Callable, tuple[str, ...]], Any]`, keyed by
 - **Scoped per request**: created fresh or passed in by the caller
 - **Shared across the tree.** If two dependencies both depend on `get_db`, the
   database connection is created once
-- **Opt-in per node**: `use_cache=False` disables caching for a specific node
+- **Opt-out per node**: `use_cache=False` disables caching for a specific node, so it runs on every declaration
 
 ```python
 # base.py:451

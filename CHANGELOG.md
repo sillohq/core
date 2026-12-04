@@ -5,6 +5,16 @@ All notable changes to Sillo are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `Depend(fn, use_cache=False)` opts a dependency out of per-request caching. The flag existed only on the internal `Dependant`, so there was no way to declare the opt-out from a route.
+
+### Fixed
+
+- Dependency results are now cached per request for **every** dependency, not only those that declare a nested `Depend(...)`. A leaf dependency — a settings object, a database connection, a value built from `Query`/`Header` — resolved twice in one request now runs once, matching the documented behaviour. The cache key is `(callable, tuple_of_nested_Depend_names)` and the cache is still scoped to a single request.
+
 ## [1.3.1] - 2026-11-08
 
 ### Added

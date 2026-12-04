@@ -181,34 +181,39 @@ You never write this ordering yourself. Declare the graph; sillo topsorts and ex
 
 ##  Caching within a single request
 
-If two dependencies both depend on `get_db`, you usually don't want to open two connections for one request. sillo caches dependency results **per request** by default.
+If two dependencies both depend on `get_db`, you usually don't want to open two connections for one request. sillo caches dependency results **per request** by default: the same callable is resolved once and reused for the rest of that request, whether it is a leaf dependency or one with sub-dependencies.
 
-The cache key is the dependency callable plus the names of any request-derived extractors it consumed. So `get_db(_)` (no request input) is cached once and reused by every other dependency that asks for it in the same request. But a dependency like `get_current_tenant(ctx, db=...)` keyed on the `X-Tenant` header would be re-run if the header value differed.
+The cache key is the dependency callable plus the names of any nested `Depend(...)` parameters it declares, so two different dependencies keep separate results while repeated declarations of the same one share a single call.
 
 ```python
 from sillo import HttpContext
 
-def get_db(_):
-    print("OPENING CONNECTION")   # printed once per ctx
+def get_db(ctx: HttpContext):
+    print("OPENING CONNECTION")   # printed once per request
     return object()
 
 
-def needs_db_a(_, db=Depend(get_db)):
+def needs_db_a(ctx: HttpContext, db=Depend(get_db, get_context=True)):
     return db
 
 
-def needs_db_b(_, db=Depend(get_db)):
+def needs_db_b(ctx: HttpContext, db=Depend(get_db, get_context=True)):
     return db
 
 
 @app.get("/x")
-async def x(ctx: HttpContext, a=Depend(needs_db_a), b=Depend(needs_db_b)):
-    # get_db() ran exactly once
+async def x(
+    ctx: HttpContext,
+    a=Depend(needs_db_a, get_context=True),
+    b=Depend(needs_db_b, get_context=True),
+):
+    # get_db() ran exactly once; a and b are the same connection
     return {"same": a is b}
 ```
 
-If you need to disable caching for a specific dependency, set `use_cache=False`
-on the `Depend`, though for most apps the default is what you want.
+If a dependency must run on every declaration instead of once per request — a
+nonce, a fresh token — pass `use_cache=False` to `Depend`, though for most apps
+the default is what you want.
 
 ##  Dependencies that clean up after themselves
 
