@@ -132,6 +132,63 @@ class QueueWorker:
         except NotImplementedError:
             pass
 
+    def _connection_for(self, queue_name: str) -> QueueConnection:
+        """The broker that serves ``queue_name``.
+
+        Queue names are not connection names. ``queue:work`` registers one
+        broker as ``"default"`` and every queue is popped from it. A name
+        that does have its own registration still wins.
+        """
+        try:
+            return self.manager.connection(queue_name)
+        except KeyError:
+            return self.manager.connection("default")
+
+    async def _reserve_job(
+        self,
+    ) -> tuple[QueueConnection, str, tuple[str, str]] | None:
+        """Take the next job, preferring earlier queues.
+
+        One queue blocks inside ``pop``: a ``BLMOVE`` (or the in-process
+        queue) wakes as soon as that list gets a job. Several queues on the
+        same connection block once, on all of them, so an idle name at the
+        front cannot hide a job behind it. Names that resolve to different
+        connections cannot share that wait; those are scanned without
+        blocking and then polled until ``sleep`` elapses.
+        """
+        names = self.options.queues
+        bound = [(self._connection_for(name), name) for name in names]
+        if len(bound) == 1:
+            conn, name = bound[0]
+            popped = await conn.pop(name, timeout=self.options.sleep)
+            if popped is None:
+                return None
+            return conn, name, popped
+
+        same_connection = all(conn is bound[0][0] for conn, _name in bound)
+        if same_connection:
+            conn = bound[0][0]
+            found = await conn.pop_preferred(
+                [name for _conn, name in bound],
+                timeout=self.options.sleep,
+            )
+            if found is None:
+                return None
+            queue_name, job_id, payload = found
+            return conn, queue_name, (job_id, payload)
+
+        deadline = time.monotonic() + self.options.sleep
+        while self._running:
+            for conn, name in bound:
+                popped = await conn.pop(name, timeout=0)
+                if popped is not None:
+                    return conn, name, popped
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(0.05, remaining))
+        return None
+
     async def _run_worker(self, worker_id: int) -> None:
         """Run Worker"""
         while self._running:
@@ -139,28 +196,14 @@ class QueueWorker:
                 await asyncio.sleep(1)
                 continue
 
-            job_data = None
-            queue_name = self.options.queues[0]
-
             try:
-                for qname in self.options.queues:
-                    try:
-                        conn = self.manager.connection(qname)
-                    except KeyError:
-                        # Queue names need not also be connection names. The
-                        # standard worker binds its broker as "default".
-                        conn = self.manager.connection("default")
-                    popped = await conn.pop(qname, timeout=self.options.sleep)
-                    if popped:
-                        job_id, payload_str = popped
-                        job_data = self.serializer.deserialize(payload_str)
-                        job_data["_job_id"] = job_id
-                        queue_name = qname
-                        break
-
-                if job_data is None:
+                reserved = await self._reserve_job()
+                if reserved is None:
                     continue
 
+                conn, queue_name, (job_id, payload_str) = reserved
+                job_data = self.serializer.deserialize(payload_str)
+                job_data["_job_id"] = job_id
                 await self._process_job(conn, queue_name, job_data, worker_id)
 
             except asyncio.CancelledError:

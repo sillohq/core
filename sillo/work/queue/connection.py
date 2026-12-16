@@ -50,6 +50,41 @@ class QueueConnection(ABC):
         """Pop the next available job. Returns (job_id, payload) or None."""
         ...  # pragma: no cover - abstract method
 
+    async def pop_preferred(
+        self,
+        queue_names: Annotated[list[str], Doc("Queues to watch, earlier names first.")],
+        *,
+        timeout: Annotated[
+            float, Doc("Seconds to wait for a job on any of the queues.")
+        ] = 0,
+    ) -> tuple[str, str, str] | None:
+        """Pop the next job, preferring earlier queue names.
+
+        The wait covers every name at once. An empty queue at the front of
+        the list must not hide a job sitting further along, and when more
+        than one queue has a job the earlier name wins.
+
+        Connections that can wait on several queues at once should override
+        this. The default polls each queue without blocking, then sleeps
+        briefly, so a job is still noticed within a short poll.
+
+        Returns:
+            ``(queue_name, job_id, payload)``, or None when the wait expires.
+        """
+        if not queue_names:
+            return None
+        deadline = time.monotonic() + max(timeout, 0)
+        while True:
+            for name in queue_names:
+                popped = await self.pop(name, timeout=0)
+                if popped:
+                    job_id, payload = popped
+                    return name, job_id, payload
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(0.05, remaining))
+
     @abstractmethod
     async def size(self, queue_name: Annotated[str, Doc("Queue name.")]) -> int:
         """Number of pending jobs."""
@@ -107,6 +142,9 @@ class SyncConnection(QueueConnection):
         self._delayed: dict[str, list[tuple[float, str, str]]] = {}
         self._pending: dict[str, dict[str, str]] = {}
         self._acks: dict[str, set[str]] = {}
+        # Set when a ready job lands. ``pop_preferred`` waits on these so an
+        # idle worker wakes on whichever queue actually received the job.
+        self._ready: dict[str, asyncio.Event] = {}
 
     def _ensure(self, name: str) -> None:
         """Ensure"""
@@ -115,6 +153,7 @@ class SyncConnection(QueueConnection):
             self._delayed[name] = []
             self._pending[name] = {}
             self._acks[name] = set()
+            self._ready[name] = asyncio.Event()
 
     async def push(self, queue_name: str, payload: str, *, delay: int = 0) -> str:
         """Push"""
@@ -126,6 +165,7 @@ class SyncConnection(QueueConnection):
             )
         else:
             await self._queues[queue_name].put((0, job_id, payload))
+            self._ready[queue_name].set()
         self._pending[queue_name][job_id] = payload
         return job_id
 
@@ -134,16 +174,90 @@ class SyncConnection(QueueConnection):
     ) -> tuple[str, str] | None:
         """Pop"""
         self._ensure(queue_name)
-
         self._release_delayed(queue_name)
+
+        # ``timeout=0`` is a non-blocking claim. Treating it as "wait forever"
+        # (``timeout or None``) made a priority scan of several queues hang
+        # on the first empty one — the same stall a blocking pop causes.
+        if timeout <= 0:
+            return self._take_now(queue_name)
 
         try:
             _, job_id, payload = await asyncio.wait_for(
-                self._queues[queue_name].get(), timeout=timeout or None
+                self._queues[queue_name].get(), timeout=timeout
             )
+            if self._queues[queue_name].empty():
+                self._ready[queue_name].clear()
             return job_id, payload
         except asyncio.TimeoutError:
             return None
+
+    async def pop_preferred(
+        self,
+        queue_names: list[str],
+        *,
+        timeout: float = 0,
+    ) -> tuple[str, str, str] | None:
+        """Pop the earliest queue that has a job, waiting on all of them."""
+        if not queue_names:
+            return None
+        for name in queue_names:
+            self._ensure(name)
+
+        deadline = time.monotonic() + max(timeout, 0)
+        while True:
+            for name in queue_names:
+                self._release_delayed(name)
+            found = self._take_preferred(queue_names)
+            if found is not None:
+                return found
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+
+            # Clear only while the queues are still empty, and do it before
+            # waiting, with no await in between. A push that lands after the
+            # clear sets the event and the wait returns; a push that landed
+            # before it was taken above.
+            for name in queue_names:
+                if self._queues[name].empty():
+                    self._ready[name].clear()
+            waiters = [
+                asyncio.create_task(self._ready[name].wait()) for name in queue_names
+            ]
+            try:
+                done, _pending = await asyncio.wait(
+                    waiters,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for waiter in waiters:
+                    if not waiter.done():
+                        waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+            if not done:
+                return None
+
+    def _take_now(self, queue_name: str) -> tuple[str, str] | None:
+        """Take one ready job without waiting. None when the queue is empty."""
+        found = self._take_preferred([queue_name])
+        if found is None:
+            return None
+        _name, job_id, payload = found
+        return job_id, payload
+
+    def _take_preferred(self, queue_names: list[str]) -> tuple[str, str, str] | None:
+        """Take from the earliest non-empty queue. No awaiting."""
+        for name in queue_names:
+            queue = self._queues[name]
+            if queue.empty():
+                continue
+            _, job_id, payload = queue.get_nowait()
+            if queue.empty():
+                self._ready[name].clear()
+            return name, job_id, payload
+        return None
 
     async def size(self, queue_name: str) -> int:
         """Size"""
@@ -157,6 +271,7 @@ class SyncConnection(QueueConnection):
             self._queues[queue_name].get_nowait()
         self._delayed[queue_name].clear()
         self._pending[queue_name].clear()
+        self._ready[queue_name].clear()
 
     def _release_delayed(self, name: str) -> None:
         """Release Delayed"""
@@ -165,6 +280,7 @@ class SyncConnection(QueueConnection):
         for when, jid, payload in self._delayed[name]:
             if when <= now:
                 self._queues[name].put_nowait((0, jid, payload))
+                self._ready[name].set()
             else:
                 remaining.append((when, jid, payload))
         self._delayed[name] = remaining
@@ -196,6 +312,29 @@ if not raw then return false end
 redis.call('LPUSH', KEYS[2], raw)
 redis.call('ZADD', KEYS[3], ARGV[1], raw)
 return raw
+"""
+
+#: Claim the first non-empty ready list, in the order the keys are given.
+#:
+#: One script, so two workers cannot each believe they took the same job, and
+#: the decision "mail before reports" happens atomically with the claim.
+#: Keys are ``(ready, processing, claims)`` repeated once per queue. The
+#: returned index is 0-based and selects which queue the payload came from.
+_CLAIM_PREFERRED_LUA = """
+local deadline = ARGV[1]
+local groups = math.floor(#KEYS / 3)
+for i = 0, groups - 1 do
+    local ready = KEYS[i * 3 + 1]
+    local processing = KEYS[i * 3 + 2]
+    local claims = KEYS[i * 3 + 3]
+    local raw = redis.call('RPOP', ready)
+    if raw then
+        redis.call('LPUSH', processing, raw)
+        redis.call('ZADD', claims, deadline, raw)
+        return {i, raw}
+    end
+end
+return false
 """
 
 #: Return timed-out claims to the ready list, and adopt orphans.
@@ -340,6 +479,10 @@ class RedisConnection(QueueConnection):
             await r.zadd(delayed, {f"{job_id}:{payload}": time.time() + delay})
         else:
             await r.lpush(key, f"{job_id}:{payload}")
+            # Wake workers blocked in ``pop_preferred``. The job itself stays
+            # on this queue's ready list until a claim script moves it, so a
+            # worker that dies during the wait loses nothing.
+            await self._signal_ready(r, queue_name)
         return job_id
 
     async def pop(
@@ -368,6 +511,98 @@ class RedisConnection(QueueConnection):
             return None
         jid, _, payload = raw.partition(":")
         return jid, payload
+
+    async def pop_preferred(
+        self,
+        queue_names: list[str],
+        *,
+        timeout: float = 0,
+    ) -> tuple[str, str, str] | None:
+        """Pop the earliest ready queue, blocking until any of them has a job.
+
+        ``BLMOVE`` waits on a single list, so calling it once per queue makes
+        an idle name at the front hide everything behind it. The claim script
+        walks the lists in order, and the wait is a pub/sub wake that ``push``
+        publishes to — the payload is never taken off its list just to be
+        noticed.
+        """
+        if not queue_names:
+            return None
+        r = await self._r()
+        found = await self._claim_preferred(r, queue_names)
+        if found is not None or timeout <= 0:
+            return found
+
+        pubsub = r.pubsub()
+        channel = self._notify_channel()
+        names = set(queue_names)
+        try:
+            await pubsub.subscribe(channel)
+            # A job pushed between the claim above and this subscribe is
+            # already on its list. Claim again before blocking so that gap
+            # cannot hide it for the rest of the timeout.
+            found = await self._claim_preferred(r, queue_names)
+            if found is not None:
+                return found
+
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                # ``subscribe`` does not read its own acknowledgement, so the
+                # first message back is that ack, not a timeout. Only a
+                # missing response means the wait expired.
+                message = await pubsub.get_message(timeout=remaining)
+                if message is None:
+                    return None
+                if message.get("type") != "message":
+                    continue
+                data = message.get("data")
+                if isinstance(data, bytes):
+                    data = data.decode()
+                if data not in names:
+                    continue
+                found = await self._claim_preferred(r, queue_names)
+                if found is not None:
+                    return found
+        finally:
+            try:
+                await pubsub.aclose()
+            except Exception:
+                logger.debug("closing queue notify subscription failed", exc_info=True)
+
+    async def _claim_preferred(
+        self, r: Any, queue_names: list[str]
+    ) -> tuple[str, str, str] | None:
+        """Maintenance, then one atomic claim across ``queue_names``."""
+        for name in queue_names:
+            ready, _, _, _ = self._keys(name)
+            await self._migrate_delayed(r, ready)
+            await self._reap_expired(r, name)
+
+        keys: list[str] = []
+        for name in queue_names:
+            ready, _, processing, claims = self._keys(name)
+            keys.extend((ready, processing, claims))
+        deadline = time.time() + self.visibility_timeout
+        result = await r.eval(_CLAIM_PREFERRED_LUA, len(keys), *keys, deadline)
+        if not result:
+            return None
+        index = int(result[0])
+        raw = result[1]
+        if isinstance(raw, bytes):
+            raw = raw.decode()
+        job_id, _, payload = raw.partition(":")
+        return queue_names[index], job_id, payload
+
+    def _notify_channel(self) -> str:
+        """Channel ``push`` publishes on when a job becomes ready."""
+        return f"{self.prefix}notify"
+
+    async def _signal_ready(self, r: Any, queue_name: str) -> None:
+        """Tell idle ``pop_preferred`` waiters that ``queue_name`` may have work."""
+        await r.publish(self._notify_channel(), queue_name)
 
     async def size(self, queue_name: str) -> int:
         """Size"""
@@ -416,6 +651,8 @@ class RedisConnection(QueueConnection):
             raw,
             available_at,
         )
+        if released and delay <= 0:
+            await self._signal_ready(r, queue_name)
         return bool(released)
 
     async def fail(
@@ -449,14 +686,22 @@ class RedisConnection(QueueConnection):
         _, _, processing, _ = self._keys(queue_name)
         return int(await r.llen(processing))
 
-    async def _migrate_delayed(self, r, key: str) -> None:
+    async def _migrate_delayed(self, r, key: str) -> int:
         """Move every due delayed job onto the ready list.
 
         Args:
             r: Redis client.
             key: The ready-list key; the delayed set is derived from it.
+
+        Returns:
+            How many jobs became ready.
         """
-        await r.eval(_MIGRATE_LUA, 2, f"{key}:delayed", key, time.time())
+        moved = int(
+            await r.eval(_MIGRATE_LUA, 2, f"{key}:delayed", key, time.time()) or 0
+        )
+        if moved and key.startswith(self.prefix):
+            await self._signal_ready(r, key.removeprefix(self.prefix))
+        return moved
 
     async def _reap_expired(self, r, queue_name: str) -> int:
         """Return abandoned jobs to the queue.
@@ -470,7 +715,7 @@ class RedisConnection(QueueConnection):
         """
         key, _, processing, claims = self._keys(queue_name)
         now = time.time()
-        return int(
+        reclaimed = int(
             await r.eval(
                 _REAP_LUA,
                 3,
@@ -480,7 +725,11 @@ class RedisConnection(QueueConnection):
                 now,
                 now + self.visibility_timeout,
             )
+            or 0
         )
+        if reclaimed:
+            await self._signal_ready(r, queue_name)
+        return reclaimed
 
 
 class ConnectionManager:
