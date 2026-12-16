@@ -4,10 +4,15 @@ WorkerOptions, WorkerPool, and MemoryFailedRepository.
 
 import asyncio
 import json
+import time
 
 import pytest
 
-from sillo.work.queue.connection import ConnectionManager, SyncConnection
+from sillo.work.queue.connection import (
+    ConnectionManager,
+    QueueConnection,
+    SyncConnection,
+)
 from sillo.work.queue.failed import FailedJob, MemoryFailedRepository
 from sillo.work.queue.payloads import PayloadSerializer
 from sillo.work.queue.workers import QueueWorker, WorkerOptions, WorkerPool
@@ -353,3 +358,203 @@ def test_memory_failed_repository_default_is_bounded():
     assert MemoryFailedRepository().max_failures == 1000
     with pytest.raises(ValueError, match="max_failures must be at least 1"):
         MemoryFailedRepository(max_failures=0)
+
+
+def _email(to: str, subject: str) -> str:
+    return json.dumps(
+        {
+            "job": "tests.test_work.work_jobs.SendEmail",
+            "data": {"to": to, "subject": subject},
+        }
+    )
+
+
+def _worker(conn: SyncConnection, queues: list[str], *, sleep: float) -> QueueWorker:
+    manager = ConnectionManager()
+    manager.add("default", conn)
+    return QueueWorker(
+        manager,
+        PayloadSerializer(),
+        MemoryFailedRepository(),
+        options=WorkerOptions(concurrency=1, sleep=sleep, queues=queues),
+    )
+
+
+async def _stop_worker(worker: QueueWorker, task: asyncio.Task) -> None:
+    worker.stop()
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+async def test_idle_first_queue_does_not_block_a_later_one():
+    """A quiet queue at the front of the list must not hide work behind it.
+
+    The worker used to ``pop`` ``mail`` with the full sleep as its timeout,
+    so a report pushed while mail was empty sat until that pop gave up.
+    """
+    SENT_EMAILS.clear()
+    conn = SyncConnection()
+    worker = _worker(conn, ["mail", "reports"], sleep=5)
+    task = asyncio.create_task(worker.run())
+    try:
+        await asyncio.sleep(0.05)
+        assert SENT_EMAILS == []
+        started = time.monotonic()
+        await conn.push("reports", _email("r@ex", "export"))
+        for _ in range(50):
+            if SENT_EMAILS:
+                break
+            await asyncio.sleep(0.02)
+        assert SENT_EMAILS == ["r@ex:export"]
+        assert time.monotonic() - started < 0.5
+    finally:
+        await _stop_worker(worker, task)
+
+
+async def test_earlier_queue_still_wins_when_both_have_work():
+    SENT_EMAILS.clear()
+    conn = SyncConnection()
+    await conn.push("reports", _email("r@ex", "export"))
+    await conn.push("mail", _email("m@ex", "ping"))
+    worker = _worker(conn, ["mail", "reports"], sleep=5)
+    task = asyncio.create_task(worker.run())
+    try:
+        for _ in range(50):
+            if len(SENT_EMAILS) == 2:
+                break
+            await asyncio.sleep(0.02)
+        assert SENT_EMAILS == ["m@ex:ping", "r@ex:export"]
+    finally:
+        await _stop_worker(worker, task)
+
+
+async def test_queues_on_different_connections_are_polled():
+    """Names bound to different brokers cannot share one blocking wait."""
+    SENT_EMAILS.clear()
+    mail = SyncConnection()
+    reports = SyncConnection()
+    manager = ConnectionManager()
+    manager.add("mail", mail)
+    manager.add("reports", reports)
+    worker = QueueWorker(
+        manager,
+        PayloadSerializer(),
+        MemoryFailedRepository(),
+        options=WorkerOptions(concurrency=1, sleep=5, queues=["mail", "reports"]),
+    )
+    task = asyncio.create_task(worker.run())
+    try:
+        await asyncio.sleep(0.05)
+        started = time.monotonic()
+        await reports.push("reports", _email("r@ex", "export"))
+        for _ in range(50):
+            if SENT_EMAILS:
+                break
+            await asyncio.sleep(0.02)
+        assert SENT_EMAILS == ["r@ex:export"]
+        assert time.monotonic() - started < 0.5
+    finally:
+        await _stop_worker(worker, task)
+
+
+async def test_same_connection_idle_timeout_returns_without_a_job():
+    conn = SyncConnection()
+    worker = _worker(conn, ["mail", "reports"], sleep=0.05)
+    task = asyncio.create_task(worker.run())
+    await asyncio.sleep(0.15)
+    await _stop_worker(worker, task)
+    assert worker._jobs_processed == 0
+
+
+async def test_different_connections_stop_during_the_poll():
+    mail = SyncConnection()
+    reports = SyncConnection()
+    manager = ConnectionManager()
+    manager.add("mail", mail)
+    manager.add("reports", reports)
+    worker = QueueWorker(
+        manager,
+        PayloadSerializer(),
+        MemoryFailedRepository(),
+        options=WorkerOptions(concurrency=1, sleep=5, queues=["mail", "reports"]),
+    )
+    task = asyncio.create_task(worker.run())
+    await asyncio.sleep(0.05)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=1)
+    assert worker._jobs_processed == 0
+
+
+async def test_different_connections_give_up_when_nothing_arrives():
+    mail = SyncConnection()
+    reports = SyncConnection()
+    manager = ConnectionManager()
+    manager.add("mail", mail)
+    manager.add("reports", reports)
+    worker = QueueWorker(
+        manager,
+        PayloadSerializer(),
+        MemoryFailedRepository(),
+        options=WorkerOptions(concurrency=1, sleep=0.05, queues=["mail", "reports"]),
+    )
+    task = asyncio.create_task(worker.run())
+    await asyncio.sleep(0.2)
+    await _stop_worker(worker, task)
+    assert worker._jobs_processed == 0
+
+
+class _PollingConnection(QueueConnection):
+    """A connection that only implements ``pop``, so the default wait is used."""
+
+    def __init__(self):
+        self.ready: dict[str, list[str]] = {}
+
+    async def push(self, queue_name: str, payload: str, *, delay: int = 0) -> str:
+        self.ready.setdefault(queue_name, []).append(payload)
+        return "job"
+
+    async def pop(self, queue_name: str, *, timeout: float = 0):
+        items = self.ready.get(queue_name, [])
+        if not items:
+            return None
+        return "job", items.pop(0)
+
+    async def size(self, queue_name: str) -> int:
+        return len(self.ready.get(queue_name, []))
+
+
+async def test_default_pop_preferred_polls_every_queue():
+    conn = _PollingConnection()
+    assert await conn.pop_preferred([], timeout=1) is None
+    assert await conn.pop_preferred(["mail", "reports"], timeout=0) is None
+
+    await conn.push("reports", "export")
+    await conn.push("mail", "ping")
+    assert await conn.pop_preferred(["mail", "reports"], timeout=0) == (
+        "mail",
+        "job",
+        "ping",
+    )
+    assert await conn.pop_preferred(["mail", "reports"], timeout=0) == (
+        "reports",
+        "job",
+        "export",
+    )
+
+    async def push_late():
+        await asyncio.sleep(0.02)
+        await conn.push("reports", "export")
+
+    asyncio.create_task(push_late())
+    found = await conn.pop_preferred(["mail", "reports"], timeout=0.3)
+    assert found == ("reports", "job", "export")
+
+
+async def test_sync_pop_preferred_times_out_when_nothing_arrives():
+    conn = SyncConnection()
+    assert await conn.pop_preferred([], timeout=1) is None
+    assert await conn.pop_preferred(["mail", "reports"], timeout=0) is None
+    assert await conn.pop_preferred(["mail"], timeout=0.05) is None
