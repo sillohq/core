@@ -157,9 +157,16 @@ list for someone else.
 
 The price is that **a job can run more than once**:
 
-- it outlives `visibility_timeout` while still working, so the queue assumes
-  the worker is gone and hands it to another one;
+- a worker stalls past `visibility_timeout` without renewing its claim, so the
+  queue assumes the worker is gone and hands it to another one;
 - or the worker finishes, dies before acknowledging, and the job comes back.
+
+`QueueWorker` automatically extends the in-flight claim every third of
+`visibility_timeout` while `handle()` is running, and stops once the job is
+acknowledged, fails, or hits its own `timeout`. If a renewal reports that the
+claim has already expired or been released, the worker stops renewing and
+cancels the running job. A crashed worker stops
+renewing, so its job still returns to the queue once the lease expires.
 
 **Write jobs so a second run is harmless**. Key writes on the job's own id, or
 check whether the work is already done before doing it. No setting removes
@@ -168,16 +175,18 @@ is doing idempotency on your behalf and hoping.
 
 ####  Choosing a visibility timeout
 
-Set it comfortably above your slowest job.
+Set `visibility_timeout` to how long you are willing to wait for a crashed
+worker's job to be reclaimed.
 
-- **Too low** and healthy jobs are re-run underneath themselves, so a slow job
-  gets a second worker while the first is still going.
+- **Too low** and brief Redis hiccups or event-loop pauses can let claims
+  expire before the heartbeat renews them.
 - **Too high** and a job whose worker died sits idle that long before anyone
   retries it.
 
-The default of 300s suits jobs measured in seconds. If one queue holds a job
-that takes an hour, give that queue its own connection rather than raising the
-timeout for everything.
+The default of 300s is renewed automatically every 100s while a healthy worker
+is executing a job, so raising a job's `timeout` above `visibility_timeout`
+keeps the claim alive without delaying crash recovery for the rest of the
+queue.
 
 ####  Inspecting what is in flight
 

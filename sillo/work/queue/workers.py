@@ -230,7 +230,11 @@ class QueueWorker:
             job_instance._job_id = job_id
             job_instance._attempts = attempt
 
-            await job_instance.fire()
+            claimed = await self._fire_with_heartbeat(
+                conn, queue_name, job_id, job_instance, worker_id, job_class_name
+            )
+            if not claimed:
+                return
             await conn.ack(queue_name, job_id)
             self._jobs_processed += 1
             logger.debug("[worker-%d] ✓ %s", worker_id, job_class_name)
@@ -315,6 +319,96 @@ class QueueWorker:
                 await conn.fail(queue_name, job_id, payload, tb)
             except Exception:
                 logger.exception("Failed to settle failed job")
+
+    async def _fire_with_heartbeat(
+        self,
+        conn: QueueConnection,
+        queue_name: str,
+        job_id: str,
+        job_instance: Any,
+        worker_id: int,
+        job_class_name: str,
+    ) -> bool:
+        """Run ``job_instance.fire()`` while extending its claim on a heartbeat.
+
+        Stops extending before returning or propagating any error, timeout, or
+        cancellation. Returns ``False`` if the backend reports the claim was
+        lost while running, cancelling execution without killing the worker.
+        """
+        interval = conn.heartbeat_interval()
+        if interval is None or interval <= 0:
+            await job_instance.fire()
+            return True
+
+        job_task = asyncio.create_task(job_instance.fire())
+        heartbeat = asyncio.create_task(
+            self._renew_claim(
+                conn,
+                queue_name,
+                job_id,
+                interval,
+                worker_id,
+                job_class_name,
+            )
+        )
+        try:
+            done, _ = await asyncio.wait(
+                {job_task, heartbeat}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if heartbeat in done:
+                heartbeat.result()
+                if not job_task.done():
+                    job_task.cancel()
+                results = await asyncio.gather(job_task, return_exceptions=True)
+                if isinstance(results[0], Exception):
+                    logger.warning(
+                        "[worker-%d] ignoring error from %s (%s) after lost claim: %s",
+                        worker_id,
+                        job_class_name,
+                        job_id,
+                        results[0],
+                    )
+                return False
+            job_task.result()
+            return True
+        finally:
+            pending = [t for t in (heartbeat, job_task) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _renew_claim(
+        self,
+        conn: QueueConnection,
+        queue_name: str,
+        job_id: str,
+        interval: float,
+        worker_id: int,
+        job_class_name: str,
+    ) -> None:
+        """Periodically extend ``job_id``'s claim until cancelled or lost."""
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                extended = await conn.extend_claim(queue_name, job_id)
+            except Exception:
+                logger.warning(
+                    "[worker-%d] failed to extend claim for %s (%s); will retry",
+                    worker_id,
+                    job_class_name,
+                    job_id,
+                    exc_info=True,
+                )
+                continue
+            if not extended:
+                logger.warning(
+                    "[worker-%d] lost claim for %s (%s); cancelling execution",
+                    worker_id,
+                    job_class_name,
+                    job_id,
+                )
+                return
 
     @staticmethod
     def _build_job(job_cls: type, job_data: dict[str, Any]) -> Any:
