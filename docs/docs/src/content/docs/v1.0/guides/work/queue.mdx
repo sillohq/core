@@ -165,8 +165,11 @@ The price is that **a job can run more than once**:
 `visibility_timeout` while `handle()` is running, and stops once the job is
 acknowledged, fails, or hits its own `timeout`. If a renewal reports that the
 claim has already expired or been released, the worker stops renewing and
-cancels the running job. A crashed worker stops
-renewing, so its job still returns to the queue once the lease expires.
+cancels the running job (note that claims are keyed by job id without per-claim
+fencing tokens, so if a job is reaped and already reclaimed by another worker
+before a stalled worker's next renewal, that renewal can still see a live
+claim). A crashed worker stops renewing, so its job still returns to the queue
+once the lease expires.
 
 **Write jobs so a second run is harmless**. Key writes on the job's own id, or
 check whether the work is already done before doing it. No setting removes

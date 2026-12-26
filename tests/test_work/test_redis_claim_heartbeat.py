@@ -195,7 +195,8 @@ async def test_heartbeat_interval_defaults_clamps_and_guards():
     assert tiny_conn.heartbeat_interval() == pytest.approx(0.001)
 
     redis_conn.visibility_timeout = 0
-    assert redis_conn.heartbeat_interval() is None
+    with pytest.raises(ValueError, match="visibility_timeout"):
+        redis_conn.heartbeat_interval()
 
 
 async def test_extend_claim_advances_live_claim_and_never_shrinks(monkeypatch):
@@ -665,3 +666,39 @@ async def test_outer_cancel_propagates_even_when_claim_is_lost():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert "cancelled:both" in EVENTS
+
+
+
+def test_mutated_invalid_visibility_timeout_raises_in_heartbeat_interval():
+    conn = _make_redis_conn(visibility_timeout=30.0)
+    for bad in (0.0, -5.0, float("nan"), float("inf"), True):
+        conn.visibility_timeout = bad  # type: ignore[assignment]
+        with pytest.raises(ValueError, match="visibility_timeout"):
+            conn.heartbeat_interval()
+
+
+async def test_transient_extend_error_retries_faster_than_full_interval(monkeypatch):
+    sleeps: list[float] = []
+    calls = 0
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    conn = _make_redis_conn(visibility_timeout=9.0)
+
+    async def flaky_extend(queue_name: str, job_id: str) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("transient redis hiccup")
+        if calls == 2:
+            return True
+        return False
+
+    conn.extend_claim = flaky_extend  # type: ignore[method-assign]
+    worker = QueueWorker(None, PayloadSerializer(), MemoryFailedRepository())  # type: ignore[arg-type]
+    await worker._renew_claim(conn, "default", "j1", 3.0, worker_id=0, job_class_name="J")
+    # Initial wait = 3.0s; after error retries at min(3.0/3, 1.0)=1.0s; after recovery resets to 3.0s
+    assert sleeps == [3.0, 1.0, 3.0]

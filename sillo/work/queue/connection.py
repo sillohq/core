@@ -678,7 +678,7 @@ class RedisConnection(QueueConnection):
         """Renew active claims every third of ``visibility_timeout``."""
         timeout = self.visibility_timeout
         if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-            return None
+            raise ValueError("visibility_timeout must be finite and greater than zero")
         return max(timeout / 3, 0.001)
 
     async def extend_claim(self, queue_name: str, job_id: str) -> bool:

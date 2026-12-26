@@ -388,8 +388,9 @@ class QueueWorker:
         job_class_name: str,
     ) -> None:
         """Periodically extend ``job_id``'s claim until cancelled or lost."""
+        sleep_for = interval
         while True:
-            await asyncio.sleep(interval)
+            await asyncio.sleep(sleep_for)
             try:
                 extended = await conn.extend_claim(queue_name, job_id)
             except Exception:
@@ -400,7 +401,9 @@ class QueueWorker:
                     job_id,
                     exc_info=True,
                 )
+                sleep_for = min(interval / 3, 1.0)
                 continue
+            sleep_for = interval
             if not extended:
                 logger.warning(
                     "[worker-%d] lost claim for %s (%s); cancelling execution",
