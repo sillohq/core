@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -92,6 +93,28 @@ class QueueConnection(ABC):
 
     async def clear(self, queue_name: Annotated[str, Doc("Queue name.")]) -> None:
         """Remove all pending jobs from *queue_name*."""
+
+    def heartbeat_interval(self) -> float | None:
+        """Seconds between claim renewals while a worker runs a job.
+
+        Returns ``None`` when claims do not expire (e.g. :class:`SyncConnection`)
+        and no background heartbeat is needed.
+        """
+        return None
+
+    async def extend_claim(
+        self,
+        queue_name: Annotated[str, Doc("Queue name.")],
+        job_id: Annotated[str, Doc("ID of the in-flight job.")],
+    ) -> bool:
+        """Extend the lease on an in-flight job.
+
+        Backends with expiring visibility claims should override this to
+        atomically push the claim's deadline forward only while the job is
+        still held. Returns ``True`` if the claim is still active, or
+        ``False`` if it has been acknowledged, released, or expired.
+        """
+        return True
 
     async def ack(
         self,
@@ -380,6 +403,34 @@ return 0
 """
 
 
+#: Atomically extend a live in-flight job's claim deadline.
+#:
+#: Only an entry still held in ``processing`` with a non-expired score in
+#: ``claims`` is extended. Checking ``processing`` and the live score prevents
+#: a late heartbeat after ``ack``, ``release``, ``fail``, or reaping from
+#: resurrecting a ghost entry in ``claims``, and never shrinks the deadline if
+#: the local clock steps backward.
+_EXTEND_LUA = """
+local held = redis.call('LRANGE', KEYS[1], 0, -1)
+local prefix = ARGV[1] .. ':'
+local now = tonumber(ARGV[2])
+local deadline = tonumber(ARGV[3])
+for i = 1, #held do
+    if string.sub(held[i], 1, string.len(prefix)) == prefix then
+        local current = redis.call('ZSCORE', KEYS[2], held[i])
+        if not current or tonumber(current) <= now then
+            return 0
+        end
+        if deadline > tonumber(current) then
+            redis.call('ZADD', KEYS[2], deadline, held[i])
+        end
+        return 1
+    end
+end
+return 0
+"""
+
+
 #: Atomically replace an in-flight job with its next attempt.
 #:
 #: Retrying with ``push`` followed by ``ack`` risks duplicate work if the
@@ -413,18 +464,19 @@ class RedisConnection(QueueConnection):
     to the queue after ``visibility_timeout`` seconds and another worker runs
     it.
 
-    The cost of that guarantee is that a job can run twice: once if it
-    outlives its visibility timeout while still working, and once if a worker
-    dies after finishing but before acknowledging. **Jobs must be
-    idempotent.** There is no configuration that removes this; exactly-once
-    delivery is not something a queue can offer.
+    The cost of that guarantee is that a job can run twice: once if a worker
+    stalls past its visibility timeout without renewing its claim, and once if
+    a worker dies after finishing but before acknowledging. :class:`QueueWorker`
+    extends the claim periodically while ``handle()`` is running so healthy
+    long-running jobs are not reaped out from under themselves. **Jobs must
+    still be idempotent.** There is no configuration that removes this;
+    exactly-once delivery is not something a queue can offer.
 
     Attributes:
-        visibility_timeout: Seconds a worker may hold a job before it is
-            considered abandoned. Set it comfortably above the slowest job on
-            the queue — too low and healthy jobs are re-run underneath
-            themselves; too high and a crashed worker's job sits idle that
-            long before anyone retries it.
+        visibility_timeout: Seconds an unrenewed claim may remain in flight
+            before the job is considered abandoned and returned to the queue.
+            :class:`QueueWorker` renews active claims every third of this
+            duration.
     """
 
     def __init__(
@@ -438,6 +490,12 @@ class RedisConnection(QueueConnection):
         ] = 300.0,
     ):
         """Init"""
+        if (
+            isinstance(visibility_timeout, bool)
+            or not math.isfinite(visibility_timeout)
+            or visibility_timeout <= 0
+        ):
+            raise ValueError("visibility_timeout must be finite and greater than zero")
         self.url = url
         self.prefix = prefix
         self.visibility_timeout = visibility_timeout
@@ -495,16 +553,17 @@ class RedisConnection(QueueConnection):
         await self._migrate_delayed(r, key)
         await self._reap_expired(r, queue_name)
 
-        deadline = time.time() + self.visibility_timeout
-
         if timeout > 0:
             # BLMOVE is itself atomic, so the job is never in neither list.
-            # The claim lands a moment later; an entry that misses it because
-            # this process died in between is adopted by the next reap.
+            # Compute the deadline after BLMOVE returns so waiting for work
+            # never eats into the new job's visibility window; an entry that
+            # misses the claim because this process died in between is adopted
+            # by the next reap.
             raw = await r.blmove(key, processing, timeout, "RIGHT", "LEFT")
             if raw:
-                await r.zadd(claims, {raw: deadline})
+                await r.zadd(claims, {raw: time.time() + self.visibility_timeout})
         else:
+            deadline = time.time() + self.visibility_timeout
             raw = await r.eval(_CLAIM_LUA, 3, key, processing, claims, deadline)
 
         if not raw:
@@ -614,6 +673,24 @@ class RedisConnection(QueueConnection):
         """Clear"""
         r = await self._r()
         await r.delete(*self._keys(queue_name))
+
+    def heartbeat_interval(self) -> float | None:
+        """Renew active claims every third of ``visibility_timeout``."""
+        timeout = self.visibility_timeout
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("visibility_timeout must be finite and greater than zero")
+        return max(timeout / 3, 0.001)
+
+    async def extend_claim(self, queue_name: str, job_id: str) -> bool:
+        """Atomically push an in-flight job's visibility deadline forward."""
+        r = await self._r()
+        _, _, processing, claims = self._keys(queue_name)
+        now = time.time()
+        deadline = now + self.visibility_timeout
+        extended = await r.eval(
+            _EXTEND_LUA, 2, processing, claims, job_id, now, deadline
+        )
+        return bool(extended)
 
     async def ack(self, queue_name: str, job_id: str) -> None:
         """Drop a finished job's claim so it is never redelivered.
